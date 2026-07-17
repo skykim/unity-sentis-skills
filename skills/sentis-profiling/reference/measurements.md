@@ -1,0 +1,397 @@
+# Measurement log — Sentis 2.6 optimization (this project)
+
+> **Section IDs are append-only and STABLE**: SKILL.md files and memory notes cross-reference
+> these `§N` IDs, so never renumber or reuse an existing ID — new entries take the next free
+> number, even if that breaks physical/chronological order in this file.
+> This log is the ONE place measured results live; SKILL.md files state directions and point here.
+> 🔴 **Recording rule: measured FACTS only.**
+> (1) NO environment-specific performance figures — no absolute wall-clock values, no speed
+> multipliers, no RTF/budget percentages; they are properties of ONE device + package version.
+> Record the QUALITATIVE verdict (decisive / modest / ~tie / slower / no change), the bottleneck
+> CLASS, the protocol, and dimensionless CORRECTNESS metrics (cosine/IoU/parity, counts).
+> (2) NO per-model deployment narration — component/class names, shipped toggles/defaults,
+> remaining-lever TODO lists, artifact filenames belong in `sentis-inference/models/<model>.md`,
+> not here. An entry = experiment → verdict → transferable lesson.
+> When a number is needed, don't quote this log — **run the §2 warm-bench on the actual target.**
+> Every entry below is a hypothesis to re-verify, not a quotable figure.
+
+> Measured evidence backing the measure-first rules in this skill and the optimization rules in
+> `sentis-inference` `reference/optimization-rules.md`. **Env for all entries: Apple M1 Pro, Unity
+> editor, GPUCompute, blocking readback unless noted.** These verdicts decay: different device/
+> build/package version ⇒ re-measure. Section numbers mirror optimization-rules.md; §0 (baselines)
+> and §2 (profiler findings) exist only HERE — optimization-rules deliberately has no §0/§2.
+
+## §0. Baselines (warm, M1 editor) — cost CLASS per model, not numbers
+| Model | Warm cost class (this setup — re-measure on target) |
+|---|---|
+| YOLOv10n (640²) | blocking per-frame path eats a large share of the frame budget → per-frame use MUST go async (§4) |
+| multilingual-e5-small | one-shot embed, no per-frame pressure |
+| Whisper-tiny (full utterance) | comfortably faster than real-time, but a visible one-shot stall; cold ≫ warm |
+| Supertonic-3 (8-step synth) | faster than real-time; cold ≫ warm |
+| Gemma-3-270m | per-token cost ≫ one frame → decode one token/frame (§5¾) |
+| Silero-VAD 16k | negligible vs its 32 ms audio frame (CPU) — always-on safe |
+
+## §1. Warmup: cold → warm
+- The cold first call measured several TIMES the warm cost (both Whisper and Supertonic; magnitude
+  is model- and device-dependent — measure yours).
+- Warmup incl. a GB-scale model load is seconds-long — hide behind a loading screen.
+
+## §2. Profiler findings (Play mode, ProfilerDriver + Profiler MCP)
+- Editor frames ~99% `EditorLoop` → per-layer GPU timing not extractable in-editor.
+- GC steady-state median 637 B/frame (ReadbackAndClone is NOT a heavy GC source).
+- Median frame: GPU ~idle while the CPU is stalled → bottleneck = blocking readback stalling the CPU.
+- Gemma per-token decomposition: compute DOMINATES; logits readback (262k) and KV-clone
+  (36 tensors) are minor slices → compute-bound; a GPU-side argmax alone can only shave a sliver.
+
+## §3. Quantization before/after
+🔴 **RE-MEASURED (Sentis 2.6.1, M1 editor, GPUCompute, interleaved round-robin A/B,
+warm median of 40) — quantization is a MEMORY win, NOT a speed win here. The earlier
+"E5 Float16 clearly faster" reading did NOT reproduce.** Fair interleaved A/B (all variants share
+the same thermal/driver state each round):
+| Model | Float16 vs fp32 | Uint8 vs fp32 | accuracy |
+|---|---|---|---|
+| E5 (MatMul-heavy) | **SLOWER** | **SLOWER** | f16 cosine 1.000000 · u8 cosine 0.998235 |
+| YOLOv10n (Conv-heavy) | ~neutral (min-based) | ~neutral | (random input; scores differ under u8) |
+- **On-disk size (the real payoff): 2× smaller (f16) / 4× smaller (uint8)** — deterministic.
+- **Protocol check (why interleaved is the only quoted protocol)**: the SAME E5 f16 A/B read
+  materially differently sequential vs interleaved — timing order alone (GPU thermal/driver state)
+  shifted the ratio by an amount comparable to the effect sizes under test. No error bars taken;
+  treat the pair as a protocol-sensitivity demo, not two significant readings.
+- Medians were inflated well above min by editor/MCP interference; **min** is the reliable warm figure.
+- Lesson: **Float16/Uint8 = 2×/4× memory reduction, near-lossless; treat speed as neutral-to-negative
+  on desktop GPU and re-measure per package version.** The retired "f16 faster" reading came from a
+  different export / older package. Serialize the quantized model to `.sentis` regardless (load/ship win).
+- Element-wise diff on score-sorted detector output is a meaningless metric — use IoU/top-detection.
+
+### §3a. Uint8 ACCURACY is also model-dependent — verify per model, ship the safe format
+uint8 (4×) checked against fp32 on real task data; fall back to f16 (2×) where it degrades:
+| Fine-tuned model | uint8 task accuracy | verdict |
+|---|---|---|
+| YOLOv10n-enemy (conv vision) | ALL real test imgs top-match, **IoU essentially unchanged** → SAFE | **uint8 (4×)** |
+| Whisper-tiny-ko (STT, delicate) | transcript **BROKE** (visible word substitutions); f16 = **exact match** | **f16 (2×)** |
+| FunctionGemma-270m-ko (narrow FC) | not risked (same fragility class as Whisper) | **f16 (2×)** |
+- For comparison, f16 YOLO = identical detections (essentially lossless).
+- **Lesson: uint8 is fine for a robust conv detector but crosses the accuracy line for delicate fine-tuned
+  language/speech models — always re-check the TASK metric (transcript / IoU), never assume 4× is free.**
+
+## §4. Readback strategies (YOLOv10n, 236 layers, 640², per-frame Update main-thread cost)
+| Per-frame strategy | main-thread cost |
+|---|---|
+| monolithic Schedule + BLOCKING ReadbackAndClone every frame | LARGE — dominates the frame, every frame |
+| monolithic Schedule + ASYNC readback (request + poll) | ~zero |
+| blocking ReadbackAndClone ALONE (300×6 output!) | ≈ the full blocking path |
+→ the stall is GPU-sync wait, not transfer size.
+
+## §4½. ScheduleIterable (same YOLO, 30 layers/frame ≈ 8 frames/inference)
+- per-frame Update median dropped DRAMATICALLY vs monolithic; the completion frame still spikes
+  (it pays the blocking readback → combine with §4 async).
+
+## §5. KV cache crossover (Gemma, short sequences 6→18 tokens)
+- WITH naive cache (ReadbackAndClone 36 KV/step): clearly SLOWER per token than
+  WITHOUT cache (re-feed full sequence, empty past). → cache LOST at short length.
+
+## §5½. Prompt-prefix KV cache (FunctionGemma-270m, CPU, fixed 236-token dev block)
+- Greedy parity 5/5 utterances vs full-prompt path (bit-exact); a solid slice of the warm
+  per-command cost removed (the per-command prefix prefill eliminated — A/B in §9).
+  Prefix KV resident ≈ tens of MB.
+
+## §6. Whisper decode decomposition — compute-bound, KV round-trip NOT worth removing
+Whisper-tiny-ko, M1 editor GPUCompute, warm, real 4.6 s Korean clip → 18 decode steps. Isolated compute
+from KV transfer by reading **logits first** (forces GPU drain = compute) then KV (GPU idle = pure transfer):
+| Phase | share of total transcribe |
+|---|---|
+| logmel + encoder (1×, always pads to 30 s window) | modest |
+| first decoder pass (prefix + full KV readback) | modest |
+| decode: compute + logits readback (IRREDUCIBLE) | **DOMINANT** |
+| decode: KV readback (8 tensors/step) | minor |
+| decode: KV upload (16 SetInput/step) | minor |
+→ **the KV round-trip is a MINOR share of the loop; per-step compute dwarfs it.** The loop is
+COMPUTE-bound → the on-GPU-KV refactor would save only that sliver on a verified 4-worker model →
+below the "don't build a fix for a sliver of the budget" bar. Left as-is. Real levers here = smaller
+model / fewer tokens, NOT KV plumbing. (Contrast Gemma §5 where CPU-KV clearly LOST — there the seq
+was tiny and compute cheap; here per-token compute dominates so the round-trip is noise.)
+
+## §7. Whisper streaming verification
+- 33 s clip: plain single-window transcribe truncated at 30 s mid-sentence; the windowed streaming
+  path ran 2 windows, emitted progressive partials, recovered the tail. ≤30 s output identical.
+
+## §8. Static vs dynamic input dims (small CNN exported both ways)
+- STATIC vs DYNAMIC: identical layer count (6), warm latency identical within noise.
+- Dynamic ONNX bigger on disk (extra shape ops) but Sentis import folded them away.
+
+## §9. Deployed generative zoo — warm cost classes (retrained+quantized `.sentis`)
+M1 Pro, Unity 6.4 editor Play-less RunCommand, warmed, **ONE model resident per RunCommand** (see
+OOM note), driven through the real runtime components (not raw Workers), timed with
+`EditorApplication.timeSinceStartup`. Editor/MCP jitter inflates medians → **min is the reliable
+warm figure** (§3 lesson). Representative utterances (3 phrasings × 3 reps = n=9).
+- **270M function-caller (CPU / f16)**: per-command cost far beyond a frame → non-blocking decode
+  required (§5¾). **Prefix cache ON measurably faster warm than OFF** (A/B, same run) — confirms §5½;
+  cold is higher with cache ON (the prefill moves into warmup).
+- **0.6B chat SLM (GPUCompute / f16)**: per-QUERY cost far beyond a frame → same non-blocking rule.
+- **Flow-matching TTS (GPUCompute / fp32)**: faster than real-time; unchanged by the voice retrain —
+  a fine-tune that only swaps weights does not move the perf profile.
+- **The earlier "270M wins on CPU" note** held only for the per-step CPU-readback decode path
+  (giant-vocab argmax + KV readback) — **superseded by §9b/§9c**: GPU wins once argmax + KV move
+  on-GPU. Prefix cache helps either way.
+- 🔴 **Concurrent-resident memory ceiling:** co-loading two generative decoders + a TTS in ONE
+  process **CRASHED the editor (OOM)** on M1. Each bench loads exactly one model then destroys it;
+  don't hold multiple generative decoders resident — lazy-load.
+  (⚠ single incident, not reproduced — OOM depends on editor/machine state; treat one-model-per-bench
+  as cheap insurance, not a measured ceiling. Re-test residency on the actual build target.)
+
+### §9a. Isolated per-model unit-test scenes — correctness + cost classes
+One model per scene (the OOM-safe way to test/measure, cf. §9), each scene asserts correctness AND
+reports warm cost. All 8 deployed models **PASS** correctness. Cost-class facts beyond §0:
+- **Always-on frontend (VAD + wake-word): trivially real-time** — both run continuously without
+  threatening the frame budget.
+- **SLM per-command/QUERY cost is far beyond a frame** → non-blocking one-token-per-frame decode (§5¾).
+- **A blocking one-shot detect API stalls the main thread** → per-frame use needs the async path (§4).
+
+## §9b. Full CPU vs GPUCompute sweep, warm avg of 10 (M1 editor)
+Every model, both backends, blocking readback, per-operation (one detect / embed / frame / chunk /
+utterance / command / QUERY / clip). Warm several passes (or the component's warmup) then N timed;
+cold = first call incl. shader/graph compile. **Winners on THIS setup — re-run on your target:**
+| Model / op | winner | margin |
+|---|---|---|
+| Silero-VAD (fp16) /frame 512 | **CPU** | decisive |
+| OpenWakeWord (fp16) /chunk 1280 | **CPU** | decisive |
+| YOLOv10n-enemy (uint8) /detect 640² | **CPU** | clear (GPU cold = extreme shader-compile hit) |
+| multilingual-e5-small /embed seq64 | **GPU** | clear |
+| Whisper-tiny-ko (f16) /utterance | ~CPU | slight |
+| Supertonic-3 /utterance | ~CPU | modest |
+| FunctionGemma-270m (f16) /command | **GPU** | clear |
+| Qwen3-0.6B (f16) /QUERY ≤40tok | **GPU** | clear |
+| V-JEPA2 ViT-L (fp32) /clip 16f | **GPU** | modest (CPU n=5) |
+- **Backend rule of thumb (this HW):** *small/light* models win on **CPU** — GPU dispatch/readback
+  overhead dominates their tiny compute; *large transformers* + E5 win on **GPU** — enough compute
+  to amortize dispatch.
+- 🔴 **Corrects the older "270M SLM CPU beats GPU" note**: with the prefix-cache path + short
+  commands it clearly won on **GPU**. The CPU-preference held only for the giant-vocab-argmax-
+  dominated path measured earlier — the winner is PATH-dependent; measure per usage.
+- GPU cold is dominated by first-dispatch shader compilation — always warm up behind a loading screen.
+
+## §9c. GPU-side ArgMax head (262k-vocab decoder)
+The CPU path reads the whole `(1,seq,vocab)` logits back every token to scan one row. Replaced with
+a tiny `FunctionalGraph` ArgMax head on the same backend → read back only `seq` ints. GPUCompute,
+per command, warm-avg10, parity-checked:
+- argmax ON = **measurably faster (both avg and min), zero accuracy cost** — all calls token-exact
+  identical ON vs OFF.
+- Real but not a silver bullet: per-token compute (layers + the `hidden×vocab` unembed matmul)
+  dominates the rest. Keep such levers behind a toggle (A/B + parity fallback); the recipe lives in
+  `sentis-inference` SKILL.md "LLM / transformer decoders".
+
+### §9c-2. On-GPU KV cache (CopyOutput) — A/B VERIFIED in-project
+Replaced the per-step `present.*.ReadbackAndClone()` (2×layers GPU→CPU syncs/token) with
+`worker.CopyOutput(name, ref dst)` where `dst=null` → CloneEmpty exact-shape GPU tensor (GPU→GPU
+MemCopy, no CPU sync); the fresh tensor becomes the next step's past (null-alloc-per-step sidesteps
+`CopyOutput`'s Reshape-capacity assert). GPUCompute, per command, argmax also on:
+- KV ON = **faster on both min and avg (avg gap larger — removing the per-step sync points also
+  kills the stall JITTER), all calls parity-identical.** Zero accuracy cost.
+- **Decompose that justified skipping last-position slicing:** a maxNew sweep separates prefill from
+  per-token cost → **prefill costs less than ONE token's decode** → export-side last-position-logits
+  slicing would save a sliver for a full re-export + surgery → **skipped on measurement.** The big
+  cost is per-token; the KV round-trip was the addressable slice (done above), the rest is inherent
+  runtime dispatch + the giant unembed.
+- **Full stack (GPU + GPU-argmax + on-GPU-KV) = decisively faster per command than the CPU default
+  path, parity intact.**
+- Mobile gap remains: LiteRT/MediaPipe-class runtimes are markedly faster via on-device sampling +
+  int4/int8 fused kernels; Sentis is a general runtime.
+
+## §10. EfficientSAM3 point path — encoder/decoder profile + optimize
+Self-exported SAM two-graph split (encoder + prompt/mask-decoder). Warm, interleaved A/B, M1 editor (min = cleaner):
+| graph | winner | margin | notes |
+|---|---|---|---|
+| encoder (once/image) | **GPU** | slight | compute-bound |
+| decoder (per click) | **CPU** | clear | tiny + readback-dominated → CPU wins |
+- **Encoder is the bottleneck AND compute-bound**: drain-first decomposition → the extra-outputs
+  pure-transfer share is a TINY fraction of encode → async-readback / smaller-output fixes are pointless.
+- **Encoder f16 A/B**: GPU speed unchanged, f16-CPU clearly WORSE; size halved; embed maxdiff 2.6e-3;
+  masks unchanged (best-mask index identical, iou within 1e-3 of fp32). Confirms: **quant = MEMORY win.**
+- **Encoder cold ≈ warm on both backends** → no GPU shader-compile penalty on this graph (compute
+  dominates), so GPU wins cold AND warm even for a once-per-image op.
+- Verdict: encoder = f16 + GPU (half memory, same speed), decoder = CPU. **Only remaining encode
+  lever = lower input resolution** (compute ~scales with pixels; needs re-export + accuracy re-check,
+  not measured). Backend/quant cannot move a compute floor.
+- **Built-in Profiler snapshot (§2b recipe)**: `GetFrameSelfTimeSamples` leaf = `Semaphore.WaitForSignal`
+  ≈ the whole frame's self-time (main thread blocking on GPU), **no Download/Upload leaf pairs** →
+  the encoder is genuinely GPU-compute-bound, NOT CPU-fallback ping-pong (why GPU's win is only
+  slight). Independent confirmation of the drain-first warm-bench.
+
+### §10b. EfficientSAM3 TEXT-grounding path — 4-graph profile (M1 editor)
+4 graphs (point: image_encoder+decoder; text: text_encoder+grounding). Warm min; CPU sync-loop + GPU one-Schedule/frame Play bench:
+| graph | winner | margin | freq |
+|---|---|---|---|
+| image_encoder | **GPU** | slight | per image |
+| decoder | **CPU** | clear | per click |
+| text_encoder | ~tie | — | per prompt |
+| grounding | **GPU** | clear | per prompt |
+- **grounding is THE bottleneck (a multiple of the image-encoder pass even on GPU) and GPU-compute-bound**:
+  GPU clearly faster than CPU ⇒ NOT CPU-fallback ping-pong (fallback would make GPU slower, cf tiny
+  models §16/§18); the tiny presence read forces the drain, so the measured cost is pure compute.
+  grounding ≈ vision backbone + fusion/DETR/seg-head (the larger share). Same compute-floor story as §10.
+- **🔴 GPU bench trap re-hit**: multiple `Schedule`+readback in ONE `Update` → per-frame NRE (the
+  delayed-dispose reaper needs a frame boundary). Fix = exactly ONE graph per Update, sequential.
+- Per-graph backend split applied (heavy graphs GPU, decoder CPU) — outputs unchanged. A blocking
+  text query stalls the main thread for the whole grounding pass → async readback if responsiveness matters.
+
+## §11. EfficientSAM3 ON REAL ANDROID DEVICE — deploy pipeline verified
+Samsung SM-I610, Android 14, **Vulkan**, 16 GB. Dev build (IL2CPP/ARM64), enc+dec warm, via `adb logcat` Stopwatch:
+| backend | enc+dec verdict | correctness |
+|---|---|---|
+| **GPUCompute** (Vulkan) | **fastest** | **bit-exact to torch (refDiff 0.0000)** |
+| CPU | modestly slower | bit-exact |
+| GPUPixel | far slower | bit-exact |
+- **All 3 backends numerically EXACT to torch on-device** (incl. GPUPixel) — no mobile fp accuracy loss here.
+- On-device order = GPU > CPU > GPUPixel (pixel-shader fallback far slower).
+- **The phone was SEVERAL TIMES slower than the M1 editor** (same model+backend) → "measure on
+  target, editor is only relative" confirmed hard.
+- Pipeline (all agent-drivable): `BuildPipeline.BuildPlayer` → `adb install -r` → launch → `adb logcat`
+  capture. ⚠ BuildReport `summary.totalSize` counts IL2CPP intermediates, NOT the APK. On-device perf
+  read via **logcat Stopwatch** (verified); remote Unity-Profiler-over-network NOT verified.
+
+## §16. Wake-word FULL pipeline CPU vs GPU (M1 editor)
+Full streaming step = mel → embedding → head, each scheduled+drained once per 80 ms chunk.
+Warm, interleaved round-robin A/B, median of 40:
+- **CPU clearly faster**; the CPU step is a small fraction of the 80 ms chunk budget (large headroom).
+  → CPU chosen. CPU also dodges the GPU cold shader-compile and the per-chunk main-thread GPU-sync stall.
+- Confirms §9b's isolated-head reading on the whole pipeline: tiny always-on models → CPU
+  (GPU dispatch/readback dwarfs the compute). Correctness unchanged (same graphs).
+
+## §12. EfficientSAM3 macOS STANDALONE player — desktop deploy verified
+M1 Pro, Metal. Mono dev build, enc+dec warm, via Player.log Stopwatch:
+| backend | enc+dec verdict | correctness |
+|---|---|---|
+| **GPUCompute** | fastest (≈ CPU, near-tie) | refDiff 0.0000 |
+| CPU | near-tie | 0.0000 |
+| GPUPixel | far slower | 0.0000 |
+- 🔑 **Standalone ≈ editor (near-identical)** — the M1 editor IS a faithful proxy for a Mac
+  standalone; contrast Android (§11, several times slower). Rule: **editor ≈ desktop-standalone,
+  editor ≠ mobile device.** Backend ordering same as Android.
+- Headless launch with `-logFile`; must NOT pass `-nographics` (kills Metal → GPU backends fail).
+- 🔴 macOS build gotcha: **WebCamTexture / Microphone in ANY included script requires non-empty
+  `cameraUsageDescription` / `microphoneUsageDescription`** or the build ERRORS. Android did not
+  enforce this at build time.
+
+## §17. openWakeWord 3-stage streaming (M1 editor)
+Warm per-CHUNK cost (mel + embedding + classifier, 3 blocking readbacks), interleaved A/B,
+12-chunk warm + 40 timed. Real-time budget = 80 ms/chunk (1280 @ 16k).
+- **CPU: a small fraction of the chunk budget, low jitter** · GPU: larger fraction, high jitter.
+- Verdict: NO bottleneck on either backend, but **CPU clearly faster + far less jitter** — the
+  classic tiny/readback-dominated case (skill §3): 3 small models × 3 blocking readbacks/chunk make
+  GPU dispatch+sync overhead dominate. → CPU chosen (all platforms); CPU also matches the python
+  reference scores. Async readback NOT needed — no GPU sync to defer, and the per-chunk cost lands
+  only every ~5th frame @60 fps.
+- Already fp16 (memory only); quantization is not a speed lever here (models already tiny).
+
+## §18. Silero-VAD backend A/B (M1 editor, warm, interleaved, per-frame incl. state round-trip)
+- **CPU (Burst) wins decisively over GPUCompute** (median; same at min/p95); GC ~0 on both.
+- Tiny Conv+LSTM+Sigmoid graph; GPU dispatch + per-frame state readback round-trip dwarf the
+  compute → CPU chosen. NO bottleneck: the CPU cost is a negligible fraction of the 32 ms
+  audio-frame budget (always-on safe).
+- No optimization applied — baseline already optimal (an "optimization" that can't beat an
+  already-negligible baseline is not shipped). Async readback irrelevant on CPU; quantization is a
+  memory lever on an already-tiny model; ScheduleIterable would smooth a cost that needs no smoothing.
+- GC negligible despite per-frame tensor allocs (native resources) — no allocation hunt warranted.
+
+### §18b. Silero-VAD realistic per-Update path (mic drain + inference, CPU)
+Realistic per-render-frame mic drain (16 kHz / 60 fps); one hop inference fires every ~2 Updates.
+- **Latency: no bottleneck** — worst Update is a tiny fraction of the frame budget, before AND after the fix.
+- **GC was the only real finding** (4.63 KB/Update — a steady always-on garbage stream → gen-0
+  hitches). Fix = reuse the input buffer + index-copy the state tensor instead of `DownloadToArray()`
+  per frame → **7.2× less garbage (→0.64 KB/Update), under the 1 KB/frame "normal" bar**;
+  latency/parity unchanged.
+- Residual garbage = per-inference `ReadbackAndClone` tensor wrappers — left as-is (tensor-reuse
+  plumbing not worth a sub-1 KB return).
+
+## §19. Supertonic-3 TTS (flow-matching, 4 graphs) — per-stage decomposition (M1 editor, GPU, warm-min)
+One representative utterance, per-stage decomposition, blocking readback each:
+- **Bottleneck = vector_estimator × steps ≈ nearly all of the synth cost**; GPU clearly faster than
+  CPU on that step (vocoder too; text_encoder / duration_predictor ~tie and tiny). Compute-bound
+  (0 unsupported ops → no fallback ping-pong) → GPU chosen.
+- **On-GPU latent feedback (CopyOutput, no per-step readback): small but real win** — the latent is
+  tiny (tens of KB) so the win is removed sync stalls + per-step GC, not transfer. Kept (low-risk,
+  kills per-step jitter). Same lesson class as §9c-2, lower magnitude.
+- **Float16 on the estimator: slightly SLOWER**, size halved, cosine 1.000 / maxAbs 0.003 —
+  textbook "quant = MEMORY lever" on a conv-bound graph → mobile memory option only.
+- **Step count is the real speed knob — cost scales ~LINEARLY with steps**; waveform stayed
+  non-silent/correct-duration down to steps=2. Faster than real-time at 8 steps on this setup.
+
+## §20. E5 backend crossover vs sequence length (M1 editor, warm-min, interleaved)
+The runner feeds VARIABLE seq (exact token count, no padding). Crossover sweep, same `.sentis`,
+both workers warmed per shape, 40 timed iters/shape/backend, blocking readback:
+- **Tokenization (built-in HF Encode) is negligible** — never the bottleneck.
+- **CPU cost grows ~linearly with seq (compute-bound); GPU cost is ≈ flat (dispatch/readback-bound)**
+  → short inputs favor CPU, long inputs favor GPU.
+
+| seq | winner (this setup) |
+|----:|:------|
+| 8 | CPU (marginal) |
+| 16 | ~tie |
+| 32–512 | GPU (margin grows with seq) |
+
+**Crossover ≈ seq 16–32 on this setup — re-measure on target.** Verdict: **GPU is the correct
+default** for real embedding inputs; CPU wins only for very short inputs and only marginally — a
+length-based auto-switch would need a 2nd resident worker (2× memory) for a marginal win → NOT
+worth it. Confirms §3: no fallback ping-pong; quant stays a memory-only lever.
+
+## §21. MobileCLIP2-S0 two-tower — warm bench (editor M1)
+Per-frame Play-mode bench (blocking readback = full GPU drain; 15 warm + 40 timed). Output tiny →
+readback transfer negligible, so times = compute. 🔴 In-editor bench MUST set
+`Application.runInBackground=true` + drive via Update — an unfocused editor throttles play-mode
+Update to a crawl (and a synchronous RunCommand loop NREs GPUCompute's delayed-dispose reaper).
+- **GPU clearly faster than CPU on BOTH towers** ⇒ no CPU-fallback ping-pong; compute-bound;
+  GPU is the right backend. (GPU worst frame = the cold shader tail — paid once by warmup.)
+- **No bottleneck for on-demand usage** (text encoded once at setup; vision per click well under a
+  frame). Levers only matter if usage/target changes: per-frame → async readback; mobile memory →
+  f16 (memory only, re-check accuracy); tighter compute → lower input res (re-export + accuracy).
+  None applied — measurement says none beats baseline for on-demand desktop use.
+
+### §21b. MobileCLIP2-S0 vision — async-readback win (per-frame target)
+Chosen scenario = real-time/webcam (vision per frame); only defensible lever = async readback.
+Applied the §4 request+poll async pattern to the vision path:
+- ASYNC schedule+harvest removed nearly ALL of the per-frame main-thread block (the SYNC path pays
+  a full GPU drain on the main thread every frame). Parity cosine(sync, async) = 1.00000 (bit-exact).
+- Kept for the per-frame path (pipeline depth 1); the on-demand/button path stays SYNC — async there
+  is pure latency with no FPS benefit.
+
+## §14. FastVLM-0.5B VLM (3-graph) — backend A/B (M1 editor)
+3-graph pipeline (vision encoder 1024² + embed_tokens + merged decoder w/ custom GQA/RoPE converter
+cases). Output token-IDENTICAL on both backends (the custom converter ops run correctly on
+GPUCompute — no CPU-fallback, no crash, unlike the Qwen3-0.6B GPUCompute-crash note).
+
+🔴 **CORRECTED — an earlier version of this section was WRONG.** The first pass timed CPU via a §2
+sync-loop RunCommand but GPU via play-mode, and concluded "GPU decisively faster". That CPU reading
+was an artifact: **a sync RunCommand runs the CPU/Burst backend with Burst NOT yet compiled → the
+managed/safety path, inflated by over an order of magnitude.** Re-measured BOTH backends the SAME
+way (play-mode, warm) — the ranking FLIPS for decode. Lesson now in the skill (§2 trap).
+
+**Fair same-harness verdicts (play-mode, warm):**
+| stage | winner | margin |
+|---|---|---|
+| vision (once) | **GPU** | clear |
+| decoder prefill (once) | **GPU** | clear |
+| decode / token (seq=1) | **CPU** | decisive |
+| 32-token generation (total) | **CPU** | clear |
+- **Why decode flips to CPU:** each step is tiny seq=1 compute but pays a per-step logits readback +
+  48-KV GPU→CPU sync — dispatch+sync overhead dominates, the §3 "tiny/readback-dominated → CPU"
+  pattern (cf. the 270M SLM §9b).
+- **Verdict = per-graph split**: vision → GPU (+0 memory, clear one-time win) + embed+decoder → CPU
+  (the decode loop dominates a long generation). Beat all-CPU modestly and all-GPU decisively.
+  Prefill stays on CPU (it shares the decoder Worker; a 2nd GB-scale Worker for a small one-time win
+  was rejected). Very short generations favor all-GPU; longer ones the split.
+- Readback decomposition: the prefill logits bulk download is a significant one-off; the per-decode
+  logits copy is negligible; on-GPU KV/argmax micro-opts stay low-yield. The unfused custom GQA
+  (Tile KV-head expand + full score matmul + mask) is the decode compute floor on either backend.
+
+## §15. Piper (VITS) TTS — one-shot synth (editor M1 Pro, Sentis 2.6.1)
+Fine-tuned VITS, baked-noise ONNX (fp32), phoneme ids in → waveform out. One-shot (user-triggered),
+NOT per-frame → real-time headroom is the metric, not FPS/async.
+- **Far faster than real-time, large headroom** (warm, CPU). Readback-dominated (the readback share
+  > the Schedule share — CPU-backend readback also drains deferred compute).
+- **Bottleneck verdict: NONE on desktop.** Readback-dominated small one-shot graph ⇒ CPU is the
+  right backend (skill rule table); GPU not benched (sync-loop reaper-crash risk, and the one-shot
+  cost is already imperceptible — chasing GPU = optimizing a non-problem).
+- **f16 A/B (CPU, interleaved, MANDATORY Save→reload):** size halved; latency **slightly SLOWER** —
+  reconfirms quant = MEMORY lever; accuracy maxAbsDiff 3.5e-2 = minor, likely near-inaudible.
+- Verdict: fp32 + CPU (f16 loses on desktop → not the default, per the close-the-loop rule; f16
+  kept as a mobile memory option). Cold ≫ warm as usual → warmup.
