@@ -2,6 +2,10 @@
 
 Agent skills for **Unity Sentis** (`com.unity.ai.inference`) — five skills covering the full on-device ML pipeline, from picking a Hugging Face model to shipping and profiling it in Unity. Written in the [Agent Skills](https://agentskills.io) format (`SKILL.md` + bundled references/scripts), so they work with Claude Code, Codex, or any agent that reads markdown instructions. Every rule they encode was verified against Sentis 2.6.1 in a real project, not written from priors.
 
+## Slides
+
+Unite Seoul 2026 Presentation Slides: [Korean (KO)](./ko_slide.pdf) | [English (EN)](./en_slide.pdf)
+
 ## Skills
 
 | Skill | What it owns |
