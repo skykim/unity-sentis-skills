@@ -56,7 +56,8 @@ tokens.dataOnBackend.Upload<int>(ids, n);                 // NativeArray → GPU
 **5. Burst post-processing on CPU tensors.** ✅ (package samples)
 `CPUTensorData.Pin(tensor)` exposes the data to Burst jobs; chain with its `.fence`
 (read-dep) / `.reuse` (write-dep) `JobHandle`s. Zero-copy reads:
-`AsReadOnlyNativeArray()` / `AsReadOnlySpan()` once `IsReadbackRequestDone()`.
+`AsReadOnlyNativeArray()` / `AsReadOnlySpan()` once `IsReadbackRequestDone()` — ⚠ done ≠
+succeeded; an invalidated request also reports done (`optimization-rules.md` §4 poll-form trap).
 
 **6. Mobile traps (⚠ second-hand: team threads / Meta docs, date unknown, NOT reproduced in this
 project — re-check against current drivers/package before relying on any of these).**

@@ -395,3 +395,50 @@ NOT per-frame → real-time headroom is the metric, not FPS/async.
   reconfirms quant = MEMORY lever; accuracy maxAbsDiff 3.5e-2 = minor, likely near-inaudible.
 - Verdict: fp32 + CPU (f16 loses on desktop → not the default, per the close-the-loop rule; f16
   kept as a mobile memory option). Cold ≫ warm as usual → warmup.
+
+## §22. Face/eyebrow model sweep — 8 CV graphs, backend + quantization A/B (M5 Max, macOS **standalone player**, warm, interleaved)
+RTMPose-Face t/s/m (SimCC 256²), MediaPipe FaceMesh (192²), BlazeFace (256²), SegFormer-B5 /
+BiSeNet / SegFace-MobileNetV3 face-parsing (512²). Protocol: play-mode, one round per frame,
+round-robin across variants, 8 warm + 30 timed, warm-**min** reported.
+
+- **Backend crossover is by GRAPH COST, and the ladder is monotone.** The GPU-over-CPU verdict
+  scaled with graph weight: the two lightest graphs LOST on GPU (FaceMesh, clear) or tied
+  (BlazeFace, a wash); the 256² SimCC nets won clearly; the 512² parsers decisively; the heaviest
+  (SegFormer-B5) by an order of magnitude. Reconfirms §9b's rule of thumb (small/light → CPU,
+  heavy → GPU), now as a graded ladder under ONE protocol.
+- ⚠ **The tiny-model backend verdict is not stable — it depends on how busy the GPU already is.**
+  The SAME FaceMesh graph timed against a CPU peer (alternating frames) read several times slower
+  than in an all-GPU group where the GPU stayed hot — enough to flip the winner. For the lightest
+  graphs, treat the CPU/GPU verdict as within noise and re-A/B under the app's real GPU load.
+- **Group composition biases the absolute numbers** (not the within-group A/B): a 3-variant group
+  of a heavy model inflates every member vs the same model in a 2-variant group. Only compare
+  inside a group — which is what the interleaved protocol is for.
+- **Cold start is a per-PROCESS shader-cache fact, not a per-model one.** The first-ever GPU
+  inference on a cold Metal shader cache cost orders of magnitude more than warm (extends §1's
+  cold ≫ warm); once the OS shader cache was populated, later runs' per-model first inference fell
+  to a small multiple of warm. Budget one big one-time warmup behind a loading screen; do not
+  attribute it to the model.
+- **Quantization: zero speed win, again (8/8 models).** Float16 and Uint8 were both consistently
+  slightly SLOWER on GPUCompute and neutral-to-slightly-slower on CPU. On-disk size fell exactly
+  2×/4× — deterministic (a self-exported model with non-quantizable ops fell short of the full 4×
+  at u8). Reconfirms §3 — memory lever, never speed.
+- 🔴 **RAW TENSOR DIFF IS THE WRONG QUANTIZATION YARDSTICK — judge on the DECODED output
+  (reconfirmed, now with the inversion BOTH ways).**
+  Measured both on the same fixtures: a parser with a *large* raw diff (uint8, several % relative)
+  moved its argmax by only a few tenths of a percent = harmless; while a SimCC landmark net with a
+  *huge* relative raw diff flipped the argmax bin itself and threw brow keypoints ~29% of the input
+  width off (worst case ~58%) = destroyed. Another model showed the inversion the other way: a
+  larger f16 raw diff decoded to a bit-identical keypoint set. **Always pair a quantization A/B with
+  the decoded task metric** (keypoint displacement / argmax disagreement / detection score), never
+  max|diff| alone. (Same lesson as §3's "element-wise diff on sorted detector output is meaningless"
+  and `sentis-model-converter`'s judge-DETR-on-decoded-dets rule — now with decisive inversion evidence.)
+- **Float16 was task-safe on all 8** (worst: sub-pixel keypoint shift; argmax disagreement ≤0.05%).
+  **Uint8 was task-safe only on the parsers** (argmax disagreement 0.15–0.35%); it destroyed both
+  SimCC landmark nets and the anchor-based detector's score logits. Extends §3a's table (uint8 safe
+  on robust conv vision, breaks delicate heads) to landmark/detector logits.
+- **Edge B (ORT↔Sentis, same raw f32 bytes) was 0.000% relative on all 8 fp32 graphs**, incl. two
+  self-/re-exported ones anchored on the torch forward (A∘B). No CPU-fallback ping-pong signature.
+- Harness/env traps hit here: a synchronous RunCommand loop was unavailable (no unity-mcp), so the
+  bench ran as a play-mode coroutine in a standalone player — which is also the more honest target.
+  **A first measurement pass had to be discarded**: it shared the CPU with an unrelated ORT eval
+  process, inflating every CPU-backend row. Check the machine is quiet before trusting a CPU A/B.

@@ -132,6 +132,18 @@ Rules:
   Holding a PeekOutput view past the next Schedule is a use-after-invalidate bug.
 - For non-blocking readback use the async API (`ReadbackAndCloneAsync` / awaitable), not a blocking
   `ReadbackAndClone()` every frame — three forms: `reference/optimization-rules.md` §4.
+- 🔴 **`IsReadbackRequestDone()` means "finished", NOT "succeeded" — prefer the awaitable form.**
+  VERIFIED (2.6.1, editor Play mode): `ComputeTensorData.IsReadbackRequestDone()` just forwards
+  `m_AsyncDownloadRequest.done`, and a Unity `AsyncGPUReadbackRequest` reports `done == true` both
+  for a request that finished WITH AN ERROR and for a default-initialised struct. So the
+  `ReadbackRequest()` → `IsReadbackRequestDone()` → `ReadbackAndClone()` poll triad passes its own
+  guard and then throws `InvalidOperationException: Cannot access the data as it is not available`
+  out of `GetData()`. The triad holds the request struct ACROSS frames, and anything that
+  invalidates the GPU request in that window (device reset, editor recompile/scene-view repaint —
+  far more frequent in-editor than in a player, which is why a standalone build can pass while the
+  editor throws) is undetectable. **Use `ReadbackAndCloneAsync()`**: it issues the request and reads
+  it in the same continuation, so no cross-frame struct exists, and a genuine failure surfaces as an
+  exception at the `await` that you can catch and drop the frame on.
 - Render-pipeline integration: `cb.ScheduleWorker(worker, input)` — a `CommandBuffer`
   extension (also `ScheduleWorkerIterable`); build the CommandBuffer once and reuse it.
 

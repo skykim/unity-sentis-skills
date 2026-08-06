@@ -56,16 +56,24 @@ always-on per-frame CV model: blocking readback alone dominated the frame *even 
 going async took the main-thread cost to **~zero** (measurements §4). **For any always-on
 per-frame model, async readback is the single biggest per-frame win — do it even for tiny outputs.**
 
-Three async forms (all in 2.6; pick by call-site shape):
+Three async forms (all in 2.6; prefer 1/3 — ⚠ on 2 below):
 ```csharp
-// 1. await — cleanest inside an async method
+// 1. await — cleanest inside an async method; a genuine failure surfaces at the await (catch → drop the frame)
 using var cpu = await tensor.ReadbackAndCloneAsync();
-// 2. poll — for a per-frame Update loop that can't await (verified, ~zero main-thread median)
+// 2. poll — for a per-frame Update loop that can't await (verified, ~zero main-thread median) — ⚠ trap below
 tensor.ReadbackRequest();                       // fire, non-blocking
 // ...later frames... if (tensor.IsReadbackRequestDone()) { using var c = tensor.ReadbackAndClone(); } // now non-blocking
 // 3. callback — no async/await syntax
 tensor.ReadbackAndCloneAsync().GetAwaiter().OnCompleted(() => { /* done */ });
 ```
+🔴 **Poll-form (2) trap — `IsReadbackRequestDone()` means "finished", NOT "succeeded"** (verified
+2.6.1: it forwards `AsyncGPUReadbackRequest.done`, which is also true for an errored or
+default-initialised request). The triad holds the request across frames; anything that invalidates
+the GPU request in that window (device reset, editor recompile/repaint) passes the guard and then
+throws `InvalidOperationException` inside `ReadbackAndClone()` — frequent in-editor, rare in a
+player, so a build can pass while the editor throws. Prefer form 1/3 (no cross-frame request); if
+you must poll, try/catch the clone and drop the frame. Full rule: `sentis-inference` SKILL.md
+§"The canonical 5-step workflow" Rules.
 Other levers:
 - **Don't read back every frame** if the consumer doesn't need it (turn-based / N-frame cadence).
 - **Read only what you need** — but remember the YOLO finding: the *sync*, not the *size*, is what
