@@ -16,8 +16,9 @@
 > Every entry below is a hypothesis to re-verify, not a quotable figure.
 
 > Measured evidence backing the measure-first rules in this skill and the optimization rules in
-> `sentis-inference` `reference/optimization-rules.md`. **Env for all entries: Apple M1 Pro, Unity
-> editor, GPUCompute, blocking readback unless noted.** These verdicts decay: different device/
+> `sentis-inference` `reference/optimization-rules.md`. **Env: Apple M1 Pro, Unity editor, GPUCompute,
+> blocking readback — unless the entry's header states otherwise (later entries name their own env).**
+> These verdicts decay: different device/
 > build/package version ⇒ re-measure. Section numbers mirror optimization-rules.md; §0 (baselines)
 > and §2 (profiler findings) exist only HERE — optimization-rules deliberately has no §0/§2.
 
@@ -442,3 +443,54 @@ round-robin across variants, 8 warm + 30 timed, warm-**min** reported.
   bench ran as a play-mode coroutine in a standalone player — which is also the more honest target.
   **A first measurement pass had to be discarded**: it shared the CPU with an unrelated ORT eval
   process, inflating every CPU-backend row. Check the machine is quiet before trusting a CPU A/B.
+
+## §23. FunctionGemma-270m Korean FC — GPUCompute vs CPU (M5 Max, macOS editor Play-mode, Sentis 2.6.1)
+FunctionGemma-270m-it f16 (872 MB `.sentis`), deployed **full stack** (prefix-cache + on-GPU argmax +
+on-GPU KV, maxNew 32), driven through the real `FunctionGemmaGenerator.GenerateCall`. Play-mode
+coroutine bench (no unity-mcp sync loop — §2 GPU-reaper rule), `Application.runInBackground=true`,
+warm 8 / reps 5 over the demo's 10-command Korean set (n=50/backend). Metal, computeShaders=True.
+All 10 commands parsed to the correct tool on both backends (advance/set_formation/mark_target/
+follow_player/hold_position/report_situation + `__none__` refusal on "안녕 반가워") — parity intact.
+- **GPUCompute wins decisively per command** (avg and median agree). Confirms §9b's
+  "FunctionGemma → GPU, clear" with the full-stack path, now under the play-mode coroutine protocol
+  (absolute numbers stay in the session record per the recording rule — re-run §2 on your target).
+- **Cost scales with generated-token count, not input length** (per-token decode dominates, §9c-2):
+  the shortest replies (single-tool, no args) were the cheapest; the free-text `mark_target` and the
+  multi-token `__none__` refusal were the most expensive rows on BOTH backends — same shape, GPU
+  uniformly lower. Warm variance is tiny on GPU (min≈median) and much wider on CPU.
+- **Still "far beyond a frame"** even on GPU on this desktop setup (§9/§9a) → the non-blocking one-token-per-frame
+  decode (`GenerateCallRoutine`) remains mandatory for gameplay; this bench used the blocking call only
+  to get clean per-command latency.
+- 🔴 **Device caveat (§2c): M5 Max editor ≠ the Galaxy XR NPU target.** These are a desktop-ship ceiling;
+  re-measure on the phone/NPU (CPU-fallback for SSM-free std transformer is fine, but Sentis has no
+  int4/fused-kernel path — LiteRT/QNN will be markedly faster on-device, cf. §9c-2 mobile note).
+
+## §24. Small multilingual-FC candidate sweep — no-cache forward @L=64 (M5 Max, Sentis 2.6.1, editor Play)
+Three candidate SLM architectures exported as a **no-cache fixed-length forward** (input_ids[1,64] +
+explicit 4D causal mask → logits; use_cache=False so the recurrence unrolls to the cumsum/segsum
+naive path — NO Loop/Scan). All imported into Sentis and ran **token-exact vs original torch**
+(edge-B argmax match on the last real token). Metric = single forward-pass latency, warm avg, GPUCompute vs CPU.
+- **SmolLM2-135M (Llama)**: fastest of the three; GPU won clearly. Baseline dense decoder.
+- **LFM2-350M (gated short-conv hybrid)**: forward ≈ SmolLM2 despite far more params (few attn
+  layers, cheap convs); GPU won clearly. Gated conv exports as `Conv` (supported) — Sentis-viable.
+- **Falcon-H1-0.5B (Transformer+Mamba2 SSM)**: **an order of magnitude slower per forward than the
+  other two, and the GPU-over-CPU margin was within noise (~tie)**. The naive Mamba2 path (cumsum +
+  segment_sum, no fused selective-scan kernel) is a pile of small ops that neither backend
+  parallelizes well. Runs correctly, but the general-runtime SSM tax is real — exactly the "no
+  int4/fused kernel" caveat (cf. §9c-2 mobile note).
+- 🔴 **Overturns scout's blanket "SSM → ❌ reject".** The reject is only for the *autoregressive
+  recurrent-cache decode* path (in-place conv/ssm state → traces to Loop/Scan). A **no-cache
+  fixed-length forward unrolls the SSM to loop-free cumsum ops** and imports fine (VERIFIED Falcon-H1
+  + LFM2). Cost: O(L²)-ish, no KV reuse across tokens → only practical for short fixed contexts; the
+  SSM's speed advantage is lost because Sentis has no fused scan kernel.
+- **Real per-command decode cost (Falcon, greedy decode driving the L=64 forward once PER token —
+  this path has no KV/state cache):** per-command cost = generated tokens × one full forward, first
+  token no cheaper, GPU vs CPU still a ~tie. Against a KV-cached dense decoder of comparable class
+  (FunctionGemma-270m, §9/§23) the per-command gap is **orders of magnitude** — not the model's
+  fault: missing KV/state cache + no fused selective-scan kernel in a general runtime. Verdict: the
+  SSM no-cache forward is fine for a single classification-style pass, unusable for interactive
+  generation — deploy SSMs on LiteRT/QNN, not Sentis. (Full-causal mask is safe here: SSM/conv/attn
+  are all causal → future pad positions don't corrupt the read position.)
+- Export gotchas hit (negative Transpose perms, vmap mask crash, >2 GB → uniform f16, parity
+  numbers): converter taxonomy H/I + `verified_exports.md` (smollm2/falcon-h1/lfm2 entry) — not
+  repeated here.

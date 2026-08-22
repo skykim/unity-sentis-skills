@@ -156,3 +156,25 @@ Reproducible as ONE one-shot script: export → torch fixture → f16 downcast.
 - Exporting a stateful model's inner submodule WITHOUT its per-step context/overlap window (Silero-VAD:
   needs 576 = 64 context + 512, not 512) → imports clean, single-frame parity passes, but dead on real
   input. Verify with a real SEQUENCE vs the FULL model. See "Stateful RNN/LSTM streaming" above.
+
+## SmolLM2-135M / Falcon-H1-0.5B / LFM2-350M — no-cache fixed-length forward (verified; Sentis 2.6.1)
+Small multilingual-FC candidate sweep. All three exported as a **no-cache forward** (`use_cache=False`,
+fixed L=64) via the SAME wrapper — `forward(input_ids[1,L], mask4d[1,1,L,L]) -> logits`,
+`attn_implementation="eager"`, explicit 4D additive causal mask input (bypasses the transformers-4.5x
+vmap mask crash), `torch.onnx.export(dynamo=False, opset=20)`. Scripts: `export/export_nocache.py`
+(+ `postprocess.py` for perm-fix / uniform-f16). Triple-parity all PASS (edge-A torch vs ORT fp32;
+edge-B Sentis argmax == torch argmax, token-exact):
+- **SmolLM2-135M (LlamaForCausalLM)**: dense decoder, trivial. fp32 ONNX 652 MB (<2 GB → import as-is,
+  no f16). Edge-A 1.8e-4.
+- **Falcon-H1-0.5B (FalconH1ForCausalLM, Transformer+Mamba2)**: 🔴 **THE SSM "reject" is only for
+  cache-decode** — the no-cache naive path exported with **ZERO Loop/Scan/If/RotaryEmbedding/Attention**
+  (all default-domain: Mamba2 → cumsum/segment_sum/matmul; RoPE/attn decomposed by eager). Gotchas:
+  legacy exporter emitted **36 negative Transpose perms** (ORT+Sentis reject → normalize, taxonomy H);
+  fp32 = 2.09 GB > 2 GB cap → **manual uniform f16 → 1.05 GB** (onnxconverter-common breaks on RMSNorm;
+  ORT-CPU can't run uniform-f16 → Sentis is the f16 executor, edge-B only). Edge-A (fp32) 5.6e-4.
+- **LFM2-350M (Lfm2ForCausalLM, gated short-conv hybrid)**: gated convs export as `Conv` (supported);
+  no Loop/Scan, no negative perms. fp32 1.69 GB (<2 GB → import as-is). Edge-A 2.2e-4.
+- ⚠ **Perf reality (measurements §24):** no-cache = no KV reuse → per-command decode is one full
+  re-forward PER token, and the naive SSM path pays a steep general-runtime tax (no fused
+  selective-scan kernel). This path is for short single forwards, not long generation; for dense/gated
+  models (SmolLM2/LFM2) use their real KV-cache export for generation instead.

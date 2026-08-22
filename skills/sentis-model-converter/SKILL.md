@@ -128,8 +128,24 @@ in C#.
 
 ### c. Stateful RNN/LSTM streaming (VAD class) → hoist state to tensor I/O
 Rewrite the torch wrapper so h/c (or any recurrent state) are explicit inputs AND outputs;
-C# carries them across frames. If the graph is *inherently* iterative (SSM/linear-attention
-`Loop`/`Scan` recurrence) there is NO Sentis path — reject at scout stage.
+C# carries them across frames. For SSM/linear-attention hybrids the *autoregressive cache-decode*
+path is inherently iterative (in-place conv/ssm state → `Loop`/`Scan`) and has no Sentis path — BUT
+that is not the only path (see §4c′).
+
+### c′. SSM / hybrid decoders (Mamba2, gated-conv) → export as a NO-CACHE fixed-length forward
+🔴 **The "SSM → reject" verdict is only for cache-decode. A no-cache forward IS Sentis-viable.** With
+`use_cache=False` and a FIXED sequence length, transformers takes the *naive* SSM path, which unrolls
+the recurrence into **cumsum + segment_sum (masked cumsum) + matmul — loop-free** (both `CumSum` and
+`Trilu` import on 2.6.1). VERIFIED end-to-end, token-exact vs torch: **Falcon-H1-0.5B (Transformer+Mamba2)**
+and **LFM2-350M (gated short-conv, exports as `Conv`)** — graphs came out with ZERO `Loop`/`Scan`/`If`.
+- Wrapper: `forward(input_ids[1,L], mask4d[1,1,L,L]) -> logits`, `attn_implementation="eager"`,
+  `use_cache=False`. Feed the explicit 4D causal mask (bypasses the vmap crash, §2a). Fixed L.
+- Cost/limits (measurements §24): O(L²) per forward, **no KV/state reuse** across tokens → per-command
+  decode = one full re-forward PER token (the SSM cache advantage is lost; Sentis has no fused-scan
+  kernel). Decisively slower per forward than a dense decoder of similar size, and don't expect a
+  backend to rescue it — the naive path is many tiny ops. Practical only for short fixed contexts /
+  a single classification-style forward — not for long generation.
+  Recipes: `reference/verified_exports.md` (falcon-h1 / lfm2).
 🔴 **DON'T export the inner submodule — export the sub-path the FULL model actually runs per step,
 INCLUDING its context/overlap window.** VERIFIED trap (Silero-VAD v5): the full model
 `m(x,sr)` feeds its net **576 = 64-sample context (last 64 of the previous hop) ++ 512 new**, not the
@@ -264,6 +280,8 @@ Order B-fail suspects cheapest-first: external-data (§5, one command) → dropp
 | **E** baked post-processing | export flag baked NMS/decode → class A/B ops or batch bugs | export bare, C# post (§4e) | YOLO `nms=True` |
 | **F** missing pre-processing | Unity feeds raw input → garbage | separate preprocessing graph (§4d) | whisper log-mel |
 | **G** wrong input encoding / padding | 0-error import, per-tensor parity OK, but real inputs give wrong/flat output | match the reference's EXACT input convention (padding VALUE, special tokens, channel order) | MobileCLIP text ZERO-pad |
+| **H** negative Transpose `perm` | ORT AND Sentis reject at load: `Invalid attribute perm {0,-2,-1,1}` | normalize each perm entry `p<0 → p+rank` (`export/postprocess.py`); re-scan | Falcon-H1 / LFM2 (legacy torch exporter) |
+| **I** vmap mask-creation crash | export dies in functorch `unordered_map::at: key not found` (transformers 4.5x+ masking) | feed an explicit numeric **4D causal mask** input (§2a) → model skips its in-graph mask build | Falcon-H1 / LFM2 / SmolLM2 no-cache export |
 
 🔴 **Class G — padding value is parity-critical for conv/patch token-mixers.** A pure-attention
 transformer is padding-agnostic (pooled from the eos position, causal mask), so wrong padding hides.

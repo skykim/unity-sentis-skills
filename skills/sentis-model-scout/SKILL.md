@@ -105,7 +105,8 @@ The only real gate is ORT parity, owned by `sentis-model-converter` (§7).
 | Multi-stage audio stack (mel → embedding → classifier head) | ✅ | compose stages in C# with ring buffers |
 | Any fp32 model > 2 GB | ⚠ | quantize upstream to f16 FIRST (inline cap), then re-scan |
 | transformers.js / ORT-optimized re-uploads | ❌ as-is | find the original PyTorch repo, self-export |
-| Linear-attention / hybrid SSM-style decoders | ❌ | `Loop`/`Scan`-class graph — no current Sentis path |
+| Linear-attention / hybrid SSM-style decoders (autoregressive KV/state-cache decode) | ❌ | in-place conv/ssm state → `Loop`/`Scan` graph — no Sentis path |
+| ↳ same models as a **no-cache FIXED-LENGTH forward** (use_cache=False) | ✅ (slow) | recurrence unrolls to cumsum/segsum (loop-free) → imports & runs token-exact — VERIFIED Falcon-H1-0.5B (Mamba2) + LFM2-350M, Sentis 2.6.1. But no KV reuse (O(L²)) and no fused-scan kernel → decisively slower per forward than a dense decoder (measurements §24). Practical only for short fixed contexts. |
 
 ## 4½. Fixability triage — a FAIL condemns THIS export, not necessarily the model
 
@@ -123,7 +124,8 @@ that handoff is worth making — and with which tool.
 | > 2 GB file / external `.onnx.data` | quantize upstream to f16 — **Olive** (float16/size passes) or **torch** `.half()` before export — then inline | ✅ if f16 lands ≤ 2 GB; otherwise ❌ at this size (pick a smaller model) |
 | Quantized ONNX ops (`QLinear*`, `MatMulInteger`…) | cannot import, ever; re-export fp32/f16 from **torch**, then use *Sentis runtime* quantization (Float16/Uint8) instead | ✅ via re-export only — never directly |
 | Opset outside 7–25 | re-export pinning `--opset` (**torch** and **optimum-cli** both support) | ✅ trivial |
-| Structural `Loop`/`Scan` recurrence (SSM/linear-attention class) | none — no export tool removes structural recurrence | ❌ reject |
+| Structural `Loop`/`Scan` recurrence — SSM/linear-attention **autoregressive cache decode** | none removes the *cache* recurrence | ❌ that path |
+| ↳ SSM/hybrid as a **no-cache fixed-length forward** (`use_cache=False`) | recurrence unrolls to cumsum/segsum (loop-free); export via the converter's no-cache wrapper | ✅ (slow) — see the pipeline-fit row above (§4) and measurements §24; short fixed contexts only |
 
 **Tool selection** (mechanics live in `sentis-model-converter`):
 - **torch (`torch.onnx.export`, eager)** — maximum control; required whenever a custom wrapper

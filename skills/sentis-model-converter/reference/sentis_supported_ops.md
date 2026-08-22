@@ -55,3 +55,10 @@ TrueDiv · ScaleBias
   **`approximate='tanh'` attribute is silently ignored** — the killer trap; fix = decompose,
   `sentis-model-converter` §6.2 / §8 class C).
   An example of "not in the table ≠ import failure" — the final verdict is import + parity.
+
+## Verified-supported ops used in-project (not caveated, confirmed by import + parity)
+- **CumSum, Trilu** — the Mamba2 naive SSM path (segment_sum = masked cumsum) imports and runs
+  token-exact (Falcon-H1-0.5B no-cache forward, 2.6.1). Confirms the "un-annotated ops mostly work"
+  rule for these two, which gate any SSM/state-space no-cache export.
+- **Softplus, Exp, Where, Pad, Expand, Tile** — same graph, all fine.
+- **Conv (1-D causal)** — gated short-conv token-mixers (LFM2-350M) import as plain `Conv`.
