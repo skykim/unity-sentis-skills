@@ -33,3 +33,24 @@ Verified fine-tuned to detect a custom character and shipped as a base-COCO-vs-f
   lags on a noisy small val set. Single-class + REAL negatives DOES give selectivity, but only from a converged
   checkpoint (the converged `best_regular` rejected the negative character and fired confidently on the target; the epoch-0 `best_ema` fired on the negative).
 - ⚠ env trap: rfdetr 1.8.3 needs `transformers>=5.1,<6` but optimum-onnx pins `<4.58` → use an isolated venv.
+
+## Segmentation variant (RF-DETR-Seg) — verified (2.6.1, random-weight graph parity)
+- `RFDETRSegNano` (312², 100 queries): outputs `dets[1,100,4]` + `labels[1,100,91]` +
+  **`masks[1,100,78,78]`** = per-query mask LOGITS at 1/4 input resolution. Same TopK/GridSample
+  graph as detection (TopK is `/transformer/TopK` = two-stage query selection, NOT post-processing →
+  cutting post-processing out does not make it GPUPixel-safe; GPUPixel throws `NotImplementedException`).
+- 🔴 **CHECK THE rfdetr VERSION THAT EXPORTED IT.** `SegmentationHead.forward_export` used
+  `torch.einsum("bchw,bnc->bnhw")` in rfdetr **1.3.0 – 1.11.1**; 1.11.2 switched to MatMul. That
+  equation hits the Sentis 2.6.1 Einsum layout bug (`sentis-model-converter` §8 class J): masks import
+  with 0 errors and the right shape but are **scrambled** (Edge B maxabs 24, sorted diff 1e-4), while
+  dets/labels stay correct — so box-only checks pass. Fix: export with rfdetr ≥1.11.2 (or rewrite
+  the contraction as MatMul); `scan_onnx.py` flags the old graph. Verified: MatMul export masks
+  Edge B 1e-4 on CPU and GPUCompute.
+- Post-process = rfdetr `PostProcess`: `sigmoid(labels)` flattened over Q×C → top-k → `q = idx / C`,
+  `cls = idx % C` → `masks[q]` → **bilinear upsample (align_corners=false) to the ORIGINAL image
+  W×H** (preproc is a stretch resize, not letterbox) → binarize at **logit > 0** (= sigmoid 0.5).
+  No crop-to-box.
+- Readback: all 100 planes = 2.4 MB/frame; the sync, not the size, is the cost → async readback and
+  read only the selected planes (or select/upsample/threshold in a small Functional-API GPU graph).
+- Judge mask parity as DECODED masks (IoU of fired queries), not raw-tensor maxabs (DETR rule above).
+- Measured (M5 Max editor, warm): GPUCompute 21 ms, CPU 103 ms.

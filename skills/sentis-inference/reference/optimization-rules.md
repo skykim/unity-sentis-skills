@@ -29,8 +29,20 @@ var model = ModelLoader.Load(asset);
 ModelQuantizer.QuantizeWeights(QuantizationType.Float16, ref model);
 ModelWriter.Save(path, model);            // MUST save…
 var q = ModelLoader.Load(path);           // …and RELOAD. Running the in-memory quantized
-var worker = new Worker(q, backend);      // model directly throws KeyNotFound in Conv/layers.
+var worker = new Worker(q, backend);      // model directly throws (see below).
 ```
+- **Why reload (verified, 2.6.1 source):** the quantize pass renumbers tensor indices, so the
+  in-memory model's `inputs[i].index != i`; `Worker` uses that index as a list position.
+  Symptom varies by call path — `SetInput(name)`: `AssertionException … index 20 as model only
+  contains 2 inputs`; positional `Schedule(tensors[])`: `KeyNotFoundException` (Float16) /
+  `NullReferenceException` in `DequantizeUint8` (Uint8). Release players strip the assert
+  (`UNITY_ASSERTIONS`) and fail differently. `ModelWriter.Save` re-packs inputs first → reload fixes it.
+- 🔴 **No quantized model runs on `GPUPixel`** — even after reload: Float16 needs
+  `GPUPixelBackend.Cast` (short→float), Uint8 needs `GPUPixelBackend.DequantizeLinear`; both throw
+  `NotImplementedException`, no CPU fallback. WebGL/GPUPixel → ship fp32 or an upstream fp16 ONNX
+  (verified to run on all three backends).
+- Runtime Float16 is **weight-only**: a `Cast` back to float32 feeds each Conv/MatMul/Gather, so
+  activations are computed in fp32 — no fp16 activation overflow (unlike an upstream fp16 graph).
 Decision rules (before/after numbers: measurements §3):
 - **Quantization is a MEMORY win, not reliably a speed win — verified twice with opposite results, so
   MEASURE per model AND per package version.** Re-measured (Sentis 2.6.1, M1 GPUCompute, fair
@@ -176,7 +188,8 @@ bites when dynamic dims block constant-folding of shape-dependent subgraphs (com
       sequential biases the later variant (GPU hot/throttled); protocol alone shifted the same E5
       A/B materially (measurements §3).
 - [ ] Accuracy metric fits the output (cosine/IoU/transcript — not raw array diff on sorted/reordered output).
-- [ ] Quantized models go through Save→reload (in-memory quantized model crashes).
+- [ ] Quantized models go through Save→reload (in-memory quantized model crashes), and are NOT
+      deployed on GPUPixel (Cast/DequantizeLinear unimplemented there).
 - [ ] Didn't assume KV-cache / GPU-argmax / Float16 / static-dims helps — verified it actually did on THIS model.
 - [ ] Profiled to find the real bottleneck (compute vs readback) before building a "fix" —
       capture + diagnosis workflow lives in `sentis-profiling`.

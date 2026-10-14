@@ -35,13 +35,29 @@ StringSplit · TensorScatter · TfIdfVectorizer · Unique
 | Resize | `cubic_coeff_a`·`exclude_outside`·`extrapolation_value`·`roi`·`half_pixel_symmetric` unsupported |
 | Constant | `sparse_value`·`value_string(s)` unsupported |
 | ConvTranspose | `output_shape` unsupported |
-| Einsum | GPUCompute: only 1–2 inputs; GPUPixel unsupported |
+| Einsum | GPUCompute: only 1–2 inputs; GPUPixel unsupported. 🔴 **2.6.1 silent layout bug** (verified, not in the official docs): see below |
 | Compress / NonZero / LRN | **CPU only** |
 | LSTM | CPU/GPUCompute only (no GPUPixel) |
 | TopK / NonMaxSuppression | not on GPUPixel |
 | IsInf / IsNaN | Inf/NaN unsupported on GPUPixel |
 | ScatterElements | ScatterReductionMode unavailable on GPUCompute |
 | Dropout→Identity · Mean→Add+ScalarMad · Sum→Add · Scatter→ScatterElements · Upsample→Resize | mapped to other layers |
+
+### 🔴 Einsum output-layout bug (Sentis 2.6.1, verified — `EinsumToMatMulPass`)
+At import, every 2-operand Einsum (no repeated label, every non-output label in both operands)
+is rewritten to `Transpose → MatMul → Reshape → Transpose`, with the MatMul result in the order
+`[broadcast dims | A-only output dims | B-only output dims]` (each group sorted by output
+position). The final transpose uses the **inverse** of the permutation it needs. So the output is
+wrong whenever that permutation is **not an involution** (a 3+-cycle); plain swaps are unaffected.
+- **Silent**: 0 import errors, no exception, shape usually right, values correct but scrambled
+  (sorted-value diff ~1e-6). Same on CPU / GPUCompute / GPUPixel — it is a graph rewrite.
+- Hit: `bik,bkj->jbi`, `bij,bjk->kbi`, `bhqd,bhkd->bqkh`, **`bchw,bnc->bnhw`** (RF-DETR-Seg
+  mask head, rfdetr ≤1.11.1). Not hit: `bhqd,bhkd->bhqk`, `bqhd,bkhd->bhqk`, `bhqk,bkhd->bqhd`,
+  `bnd,dk->bnk`, `btd,bsd->tbs` — most attention einsums are safe.
+- Rule verified 40/40 on a random-equation fuzz; a 2-line fix (Transpose by `permutation`, reshape
+  by `inversePermutation`) makes all pass. `scan_onnx.py` flags affected equations.
+- Fix without patching the package: rewrite the contraction as `matmul` + explicit `permute`
+  before export (`sentis-model-converter` §6.5).
 
 Audio/signal ops on the supported list (used in this project): **STFT, DFT, HannWindow, HammingWindow,
 BlackmanWindow, MelWeightMatrix** (but see `sentis-model-converter/reference/verified_exports.md` — whisper log-mel — for the STFT `onesided=true` bug).

@@ -68,3 +68,10 @@
 - Sentis load idiom (this project): `ModelLoader.Load(ModelAsset)` → `new Worker(model, BackendType.CPU)`
   → `SetInput("input", Tensor<float>(new TensorShape(1,3,384,384), data))` → `Schedule()` →
   `PeekOutput("dets"/"labels").ReadbackAndClone().DownloadToArray()`. Backend CPU/GPUCompute (not GPUPixel: TopK).
+
+## 8. Segmentation variant — export check (RF-DETR-Seg)
+- Export with **rfdetr ≥ 1.11.2**. Versions 1.3.0 – 1.11.1 export the mask head as
+  `einsum("bchw,bnc->bnhw")`, which Sentis 2.6.1 rewrites with a wrong output transpose → masks
+  silently scrambled while dets/labels look right (verified; `sentis-model-converter` §8 class J).
+  Always run `scan_onnx.py` on the exported graph — it flags this equation.
+- Mask contract + post-processing + parity rule: `sentis-inference/models/rf-detr.md` (Segmentation).

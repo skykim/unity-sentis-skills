@@ -231,6 +231,10 @@ Split exactly as the SAM ONNX pattern; do NOT export the whole predictor.
 4. After ANY edit, in order: `scan_onnx.py` (re-scan) → `ort_parity.py` (numerics) → Netron
    eyeball for the edited region. An edit that "should be equivalent" is a hypothesis until
    ORT says so.
+5. 🔴 **Einsum flagged by `scan_onnx.py` (class J)** → remove the Einsum at the SOURCE: rewrite the
+   torch contraction as `matmul` (+ `permute`/`reshape`) so the exported graph has no Einsum.
+   E.g. `einsum("bchw,bnc->bnhw", sp, q)` → `torch.matmul(q, sp.flatten(2)).view(B, N, H, W)`.
+   Prefer this over graph surgery (no shape bookkeeping); re-scan must show no Einsum flag.
 
 ## 7. Triple-parity gate — original vs ORT vs Sentis (model-agnostic, verified)
 
@@ -281,6 +285,7 @@ Order B-fail suspects cheapest-first: external-data (§5, one command) → dropp
 | **F** missing pre-processing | Unity feeds raw input → garbage | separate preprocessing graph (§4d) | whisper log-mel |
 | **G** wrong input encoding / padding | 0-error import, per-tensor parity OK, but real inputs give wrong/flat output | match the reference's EXACT input convention (padding VALUE, special tokens, channel order) | MobileCLIP text ZERO-pad |
 | **H** negative Transpose `perm` | ORT AND Sentis reject at load: `Invalid attribute perm {0,-2,-1,1}` | normalize each perm entry `p<0 → p+rank` (`export/postprocess.py`); re-scan | Falcon-H1 / LFM2 (legacy torch exporter) |
+| **J** Einsum output-layout bug | 0-error import, output shape right, values present but **scrambled** (sorted diff ~0, element diff large); same on every backend | `scan_onnx.py` flags it; rewrite as `matmul`+`permute` at export (§6.5) | RF-DETR-Seg masks (`bchw,bnc->bnhw`, rfdetr ≤1.11.1) |
 | **I** vmap mask-creation crash | export dies in functorch `unordered_map::at: key not found` (transformers 4.5x+ masking) | feed an explicit numeric **4D causal mask** input (§2a) → model skips its in-graph mask build | Falcon-H1 / LFM2 / SmolLM2 no-cache export |
 
 🔴 **Class G — padding value is parity-critical for conv/patch token-mixers.** A pure-attention
@@ -294,7 +299,13 @@ caught it — the §7 "run a real sequence, not one fixture" rule generalizes fr
 sequence-conv model. Fix lives in the C# runtime (zero-init the id tensor, copy only real ids), not the
 graph — so state the padding contract in the handoff to `sentis-inference`.
 
-⚠ Version pins: classes C and D were verified on Sentis **2.6.1** — re-verify on every package bump
+🔴 **Class J — Einsum layout bug** (Sentis 2.6.1 `EinsumToMatMulPass`): a 2-operand Einsum whose
+output order is a non-involution permutation of the MatMul order `[broadcast | A-only | B-only]`
+comes out transposed by the inverse permutation. Full rule + examples:
+`reference/sentis_supported_ops.md`. Diagnostic tell on Edge B: compare `sort(sentis)` vs
+`sort(ort)` — ~0 there but large element-wise diff = layout bug, not numerics.
+
+⚠ Version pins: classes C, D and J were verified on Sentis **2.6.1** — re-verify on every package bump
 (C is a plausible upstream fix — 2.6.1 already routes Gelu-tanh→`GeluFast`, just not equal to
 pytorch_tanh; D's mechanism is isolated via same-graph inline A/B + forced-reimport control, §5).
 

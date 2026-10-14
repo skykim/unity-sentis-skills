@@ -16,6 +16,7 @@ Checks (sentis-model-scout skill §2.4):
   - external data initializers (*.onnx.data sidecar -> Sentis silently mis-reads; must inline)
   - tensors with >8 dims, sparse initializers, string/complex dtypes
   - file size vs the 2 GB single-file inline cap (protobuf)
+  - Einsum equations that hit the 2.6.1 EinsumToMatMulPass layout bug (silent wrong output)
 
 NOTE: passing this scan != working import. Attribute-level traps (e.g. Gelu approximate='tanh')
 pass any op scan — the real gate is ORT parity (sentis-model-converter §7).
@@ -64,6 +65,36 @@ CONVERTIBLE_CONTRIB = {"SimplifiedLayerNormalization", "SkipSimplifiedLayerNorma
 BAD_DTYPES = {8: "string", 14: "complex64", 15: "complex128"}  # onnx.TensorProto enums
 INLINE_CAP = 2 * 1024**3
 
+def einsum_layout_bug(eq):
+    """True if Sentis 2.6.1 EinsumToMatMulPass rewrites `eq` with a WRONG output transpose.
+
+    The pass lowers a 2-operand Einsum to MatMul in the order [broadcast | A-only out | B-only out]
+    (each group sorted by output position), then transposes back with the INVERSE of the needed
+    permutation. Wrong iff that output permutation is not an involution (a 3+-cycle). Silent:
+    no error, values correct but scrambled. Verified 40/40 on a random-equation fuzz.
+    Returns None when the equation can't be judged (ellipsis)."""
+    eq = eq.replace(" ", "")
+    if "..." in eq:
+        return None
+    lhs, _, out = eq.partition("->")
+    ops = lhs.split(",")
+    if len(ops) != 2:
+        return False                        # pass only rewrites 2-operand Einsum
+    a, b = ops
+    if not _:                               # implicit output: labels seen once, alphabetical
+        out = "".join(sorted(c for c in set(a + b) if (a + b).count(c) == 1))
+    if len(set(a)) != len(a) or len(set(b)) != len(b):
+        return False                        # repeated label -> pass skips (native kernel)
+    if any((c in a) != (c in b) and c not in out for c in set(a + b)):
+        return False                        # label only in one operand, summed -> pass skips
+    pos = {c: i for i, c in enumerate(out)}
+    bc = sorted([c for c in out if c in a and c in b], key=pos.get)
+    ao = sorted([c for c in out if c in a and c not in b], key=pos.get)
+    bo = sorted([c for c in out if c in b and c not in a], key=pos.get)
+    order = bc + ao + bo
+    perm = [order.index(c) for c in out]
+    return any(perm[perm[i]] != i for i in range(len(perm)))
+
 def scan(path):
     issues, notes, notes_extra = [], [], []
     size = os.path.getsize(path)
@@ -78,7 +109,7 @@ def scan(path):
     else:
         notes.append(f"opset {v}")
 
-    ops, ext_data = {}, False
+    ops, ext_data, einsum_bad = {}, False, {}
     graphs = [m.graph]
     while graphs:                       # include subgraphs (If/Loop bodies)
         g = graphs.pop()
@@ -100,12 +131,25 @@ def scan(path):
         for n in g.node:
             key = (n.domain or "ai.onnx", n.op_type)
             ops[key] = ops.get(key, 0) + 1
+            if n.op_type == "Einsum" and key[0] == "ai.onnx":
+                eq = next((a.s.decode() for a in n.attribute if a.name == "equation"), "")
+                verdict = einsum_layout_bug(eq)
+                if verdict or verdict is None:
+                    einsum_bad.setdefault((eq, verdict), []).append(n.name or "?")
             for attr in n.attribute:
                 if attr.type == onnx.AttributeProto.GRAPH:
                     graphs.append(attr.g)
                 elif attr.type == onnx.AttributeProto.GRAPHS:
                     graphs.extend(attr.graphs)
 
+    for (eq, verdict), names in einsum_bad.items():
+        if verdict:
+            issues.append(f"Einsum '{eq}' x{len(names)} -> Sentis 2.6.1 EinsumToMatMulPass output-permutation "
+                          "bug: imports with 0 errors, values correct but LAYOUT SCRAMBLED. Fix: rewrite as "
+                          "MatMul + Transpose before export (sentis-model-converter \u00a76.5, \u00a78 class J)")
+        else:
+            notes_extra.append(f"Einsum '{eq}' x{len(names)}: ellipsis, layout-bug rule not evaluated -- "
+                               "confirm with Edge-B parity (sentis-model-converter \u00a78 class J)")
     if ext_data:
         issues.append("EXTERNAL DATA (.onnx.data sidecar) -> Sentis mis-reads silently; "
                       "inline first (sentis-model-converter scripts/inline_onnx.py)")

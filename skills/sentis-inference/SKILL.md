@@ -166,7 +166,8 @@ wins lost in practice — read the full rules before applying §3/§5/§8.
 4. **Quantization = memory win, not a speed win** — re-measured (Sentis 2.6.1/M1, fair A/B):
    Float16 & Uint8 ran E5 slightly SLOWER and YOLO neutral (§3); reliable payoff is ~2×/4×
    smaller, near-lossless. Measure per model AND package version; don't quantize for speed on
-   desktop GPU. MUST Save→reload after `QuantizeWeights` (in-memory quantized model throws). (§3)
+   desktop GPU. MUST Save→reload after `QuantizeWeights` (in-memory quantized model throws);
+   quantized models do NOT run on GPUPixel at all. (§3)
 5. **KV cache is NOT automatic** — a naive CPU-round-trip cache measured SLOWER
    than no cache at short lengths; keep it on-GPU or skip it. Fixed prompt prefix →
    prefill once, reuse (bit-exact, tokenizer-seam trap). (§5–5½)
@@ -253,8 +254,22 @@ ModelWriter.Save(path, model);   // save a .sentis asset (Editor)
 Decision rule: start `Float16`; move to `Uint8` only if memory-bound, and always
 re-check task accuracy after. Quantization is a human decision, not "optimize it
 for me". 🔴 **Save→reload is MANDATORY** — running the in-memory quantized model
-directly throws KeyNotFound in Conv/layers. Speed is model-dependent (Float16 can
-SLOW conv-bound graphs): `reference/optimization-rules.md` §3.
+directly throws. VERIFIED root cause (2.6.1 source): `QuantizeWeights` rebuilds the model via
+`GraphToModel`, which renumbers tensor indices in node order, so `model.inputs[i].index` is no
+longer `i` (e.g. 20); `Worker` then treats that tensor index as a position in `inputs`. The
+symptom depends on the call path, so don't misdiagnose a different message as a new bug:
+`SetInput(name)` → `AssertionException: Cannot set input tensor at index 20 as model only
+contains 2 inputs`; positional `Schedule(tensors[])` → `KeyNotFoundException: key '20'`
+(Float16) / `NullReferenceException` in `DequantizeUint8` (Uint8). The assert is
+`[Conditional("UNITY_ASSERTIONS")]` — stripped in release players, which then fail differently.
+`ModelWriter.Save` writes inputs first, so Save→`ModelLoader.Load(path)` fixes all of them.
+🔴 **Quantized models do NOT run on `GPUPixel`** (verified 2.6.1, even after Save→reload):
+Float16 → `NotImplementedException` in `GPUPixelBackend.Cast` (short→float), Uint8 → in
+`GPUPixelBackend.DequantizeLinear`. No CPU fallback. GPUPixel-only targets (WebGL) must ship
+fp32, or an UPSTREAM fp16 ONNX (torch `.half()` export — verified on CPU/GPUCompute/GPUPixel).
+Float16 here is weight-only: compute stays fp32 (`Cast` inserted before each consumer), so it
+cannot overflow activations the way an upstream fp16 graph can. Speed is model-dependent
+(Float16 can SLOW conv-bound graphs): `reference/optimization-rules.md` §3.
 
 ## Model editing — Functional API (NMS, custom heads)
 
@@ -281,7 +296,7 @@ var newModel = graph.Compile();                      // SLOW + high-memory → d
 | Model | File | One-line summary |
 |---|---|---|
 | YOLOv10n (CV detect) | `models/yolo.md` | NMS-free, output `(1,300,6)` pixel-space; v8/11 need NMS baking |
-| RF-DETR nano (CV detect) | `models/rf-detr.md` | NMS-free DETR, `dets[1,300,4]`cxcywh + logits; GridSample/TopK (no GPUPixel); judge parity on decoded dets |
+| RF-DETR nano (CV detect) / -Seg | `models/rf-detr.md` | NMS-free DETR, `dets[1,300,4]`cxcywh + logits; GridSample/TopK (no GPUPixel); judge parity on decoded dets; Seg: export with rfdetr ≥1.11.2 (older = Einsum layout bug) |
 | multilingual-e5-small (embedding) | `models/e5.md` | legacy exporter, baked mean-pool+L2, `(1,384)` normalized |
 | MobileCLIP2-S0 (CLIP embedding) | `models/mobileclip2.md` | two-tower, `/255`-only preproc, `[B,512]`; text ZERO-pad (conv mixer); weights research-only |
 | Whisper-tiny (STT) | `models/whisper.md` | 4 ONNX, unmerged decoder, manual encoder/decoder KV, forced prefix |
